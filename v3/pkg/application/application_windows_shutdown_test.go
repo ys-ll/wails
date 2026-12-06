@@ -83,10 +83,13 @@ func TestUnregisterLastWindowRunsShutdown(t *testing.T) {
 			// A second call must not run the hooks again.
 			if tt.wantHook {
 				wa.unregisterWindow(fakeWindow)
+				// The accepted quit stops the message loop; cleanup runs when
+				// the loop unwinds (fork: finishShutdown).
+				wa.finishShutdown()
 			}
 
-			// destroy() leaves WM_QUIT on this thread's queue; drain it so it
-			// cannot leak into another test running on the same thread.
+			// Drain any queued messages so they cannot leak into another test
+			// running on the same thread.
 			var msg w32.MSG
 			for w32.PeekMessage(&msg, 0, 0, 0, w32.PM_REMOVE) {
 			}
@@ -154,16 +157,21 @@ func TestQuitAsksShouldQuitOnce(t *testing.T) {
 	}
 
 	app.Quit()
+	// The accepted quit stops dispatching and unwinds the loop; cleanup runs
+	// in finishShutdown (fork deferred teardown).
+	if asked != 2 || hooks != 0 || !wa.dispatch.stopped {
+		t.Fatalf("after an accepted quit: asked %d times in total, want 2; %d hooks ran, want 0; dispatch stopped: %v",
+			asked, hooks, wa.dispatch.stopped)
+	}
+	wa.finishShutdown()
 	var msg w32.MSG
-	quit := false
 	for w32.PeekMessage(&msg, 0, 0, 0, w32.PM_REMOVE) {
-		quit = quit || msg.Message == w32.WM_QUIT
 	}
-	if asked != 2 || hooks != 1 {
-		t.Errorf("after an accepted quit: asked %d times in total, want 2; %d hooks ran, want 1", asked, hooks)
+	if hooks != 1 {
+		t.Errorf("after finishShutdown: %d hooks ran, want 1", hooks)
 	}
-	if !quit || w32.IsWindow(wa.mainThreadWindowHWND) {
-		t.Errorf("WM_QUIT posted: %v, main thread window still exists: %v", quit, w32.IsWindow(wa.mainThreadWindowHWND))
+	if w32.IsWindow(wa.mainThreadWindowHWND) {
+		t.Errorf("main thread window still exists: %v", wa.mainThreadWindowHWND)
 	}
 }
 

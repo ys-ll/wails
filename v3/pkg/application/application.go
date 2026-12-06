@@ -252,7 +252,6 @@ type (
 		showAboutDialog(name string, description string, icon []byte)
 		setIcon(icon []byte)
 		on(id uint)
-		dispatchOnMainThread(id uint)
 		hide()
 		show()
 		getPrimaryScreen() (*Screen, error)
@@ -480,7 +479,7 @@ type App struct {
 	impl platformApp
 	// earlyDispatch holds main-thread work sent before Run created impl; Run hands it on once impl exists.
 	earlyDispatchLock sync.Mutex
-	earlyDispatch     []func()
+	earlyDispatch     []mainThreadCall
 
 	// The main application menu (private - use app.Menu.GetApplicationMenu/SetApplicationMenu)
 	applicationMenu *Menu
@@ -819,7 +818,7 @@ func (a *App) Run() error {
 			go func() {
 				defer handlePanic()
 				for _, fn := range early {
-					a.dispatchOnMainThread(fn)
+					a.dispatchMainThreadCall(fn)
 				}
 			}()
 		}
@@ -835,6 +834,15 @@ func (a *App) Run() error {
 	}
 
 	if err := startup(); err != nil {
+		if owner, ok := a.impl.(interface{ finishShutdown() }); ok {
+			// These pre-Run calls were never handed to the native queue.
+			for _, call := range early {
+				if call.cancel != nil {
+					call.cancel()
+				}
+			}
+			owner.finishShutdown()
+		}
 		return err
 	}
 	// Handle signals only after the application is ready to quit.
@@ -991,7 +999,9 @@ func (a *App) OnShutdown(f func()) {
 	InvokeAsync(f)
 }
 
-func (a *App) cleanup() {
+func (a *App) cleanup() { a.cleanupWithNativeWindows(nil) }
+
+func (a *App) cleanupWithNativeWindows(destroyWindows func()) {
 	a.shutdownLock.Lock()
 	if a.performingShutdown {
 		a.shutdownLock.Unlock()
@@ -1021,7 +1031,14 @@ func (a *App) cleanup() {
 	}
 	InvokeSync(func() {
 		a.shutdownServices()
-		a.closeAllWindows()
+		if destroyWindows != nil {
+			destroyWindows()
+			a.windowsLock.Lock()
+			a.windows = nil
+			a.windowsLock.Unlock()
+		} else {
+			a.closeAllWindows()
+		}
 		a.systemTraysLock.Lock()
 		for _, systray := range a.systemTrays {
 			systray.destroy()
@@ -1118,15 +1135,22 @@ func (a *App) platformAppReady() bool {
 	return a.impl != nil
 }
 
-func (a *App) dispatchOnMainThread(fn func()) {
+func (a *App) dispatchOnMainThread(fn func()) { a.dispatchMainThreadCall(mainThreadCall{run: fn}) }
+
+func (a *App) dispatchMainThreadCall(call mainThreadCall) {
 	// Before Run there is no main loop to run fn on, so it waits for one.
 	a.earlyDispatchLock.Lock()
 	if a.impl == nil {
-		a.earlyDispatch = append(a.earlyDispatch, fn)
+		a.earlyDispatch = append(a.earlyDispatch, call)
 		a.earlyDispatchLock.Unlock()
 		return
 	}
 	a.earlyDispatchLock.Unlock()
+	if dispatcher, ok := a.impl.(interface{ dispatchMainThreadCall(mainThreadCall) }); ok {
+		dispatcher.dispatchMainThreadCall(call)
+		return
+	}
+	fn := call.run
 	// If we are on the main thread, just call the function
 	if a.impl.isOnMainThread() {
 		fn()
@@ -1138,7 +1162,7 @@ func (a *App) dispatchOnMainThread(fn func()) {
 	mainThreadFunctionStore[id] = fn
 	mainThreadFunctionStoreLock.Unlock()
 	// Call platform specific dispatch function
-	a.impl.dispatchOnMainThread(id)
+	a.impl.(interface{ dispatchOnMainThread(uint) }).dispatchOnMainThread(id)
 }
 
 func (a *App) Hide() {
