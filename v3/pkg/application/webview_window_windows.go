@@ -25,6 +25,7 @@ import (
 	"github.com/wailsapp/wails/v3/internal/webview2/pkg/edge"
 	"github.com/wailsapp/wails/v3/pkg/events"
 	"github.com/wailsapp/wails/v3/pkg/w32"
+	"golang.org/x/sys/windows/registry"
 )
 
 var edgeMap = map[string]uintptr{
@@ -1286,6 +1287,19 @@ func (w *windowsWebviewWindow) focus() {
 // candidate windows lose caret anchoring and appear at the screen origin.
 const wmDeferredWebviewFocus = w32.WM_APP + 0x101
 
+// scaleResyncTimerID identifies the one-shot WM_TIMER armed by
+// scheduleWebviewScaleResyncAfterRestore. Distinct from the menubar tracking
+// timer (1001) so the two never collide on the same host window.
+const scaleResyncTimerID = 1301
+
+// webviewScaleResyncDelayMs is how long the post-restore scale verification is
+// deferred. It must outlast the whole restore message sequence (WM_SIZE →
+// WM_DPICHANGED → Show() → ResizeWithBounds()), because a rasterization-scale
+// write issued inside that sequence races the restore-time reconfiguration and
+// crashes or blanks the window (#5605). WM_TIMER delivery is additionally
+// low-priority, so the handler only runs once the queue has drained.
+const webviewScaleResyncDelayMs = 150
+
 // deferRestoreWebviewFocus posts wmDeferredWebviewFocus. When restoreHostFocus
 // is true the deferred handler runs the full window focus path
 // (SetForegroundWindow + MoveFocus), otherwise it only moves focus into the
@@ -2010,9 +2024,22 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 		case w32.SIZE_MAXIMIZED:
 			if w.isMinimizing {
 				// A maximised window leaving the minimised state arrives
-				// here (not at SIZE_RESTORED), and needs the same DPI
+				// here (not when SIZE_RESTORED), and needs the same DPI
 				// resync as the restore path below (#5544).
 				w.resyncWebviewDPIAfterUnminimiseIfDPIChanged()
+				// The resync above is gated on the window's DPI actually
+				// having changed across the minimise (the #5605 crash gate).
+				// That gate is blind to the residual #5544 case: while
+				// minimised, Windows parks the window at (-32000,-32000) and
+				// Edge's own monitor-scale detection (which tracks the rect,
+				// not WM_DPICHANGED) can re-associate the parked rect with a
+				// different-DPI monitor and walk the renderer's
+				// devicePixelRatio to that monitor's scale. Windows does NOT
+				// send WM_DPICHANGED for the park, so the window's DPI reads
+				// unchanged on restore, the gate skips, and the wrong scale
+				// sticks until a manual resize. Schedule a deferred
+				// verification once the restore has fully settled.
+				w.scheduleWebviewScaleResyncAfterRestore()
 				// Undo the SIZE_MINIMIZED chromium.Hide() so the
 				// (visual-hosted) window does not restore blank. Skip it for
 				// logically hidden windows (Hide() called while minimised):
@@ -2044,6 +2071,12 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 				// rasterization scale on restore, so window.devicePixelRatio
 				// keeps the wrong monitor's value until a manual resize (#5544).
 				w.resyncWebviewDPIAfterUnminimiseIfDPIChanged()
+				// Same residual gap as the SIZE_MAXIMIZED branch above: Edge's
+				// monitor-scale detection walks the scale while the window is
+				// parked off-screen and nothing re-triggers it on restore when
+				// the window's own DPI is unchanged. Defer a verification until
+				// the restore sequence has settled.
+				w.scheduleWebviewScaleResyncAfterRestore()
 				// Undo the SIZE_MINIMIZED chromium.Hide() so the
 				// (visual-hosted) window does not restore blank. Skip it for
 				// logically hidden windows (Hide() called while minimised):
@@ -2108,6 +2141,16 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 			})
 		}
 		return 0
+
+	case w32.WM_TIMER:
+		// One-shot post-restore rasterization-scale verification; see
+		// scheduleWebviewScaleResyncAfterRestore. WM_TIMER for other IDs
+		// (e.g. the menubar's 1001) falls through to DefWindowProc.
+		if wparam == scaleResyncTimerID {
+			w32.KillTimer(w.hwnd, scaleResyncTimerID)
+			w.correctWebviewScaleAfterRestore()
+			return 0
+		}
 
 	case w32.WM_GETMINMAXINFO:
 		mmi := (*w32.MINMAXINFO)(unsafe.Pointer(lparam))
@@ -2414,6 +2457,111 @@ func (w *windowsWebviewWindow) resyncWebviewDPIAfterUnminimiseIfDPIChanged() {
 		return
 	}
 	w.resyncWebviewDPIAfterMinimise()
+}
+
+// scheduleWebviewScaleResyncAfterRestore arms the one-shot post-restore scale
+// verification (see correctWebviewScaleAfterRestore). It only matters in the
+// windowed-hosting mode where Edge owns the rasterization scale
+// (monitorScaleDetectionOn): there, Edge's monitor-scale detection tracks the
+// parked (-32000,-32000) rect while the window is minimised and can walk the
+// scale to the parked rect's monitor, and nothing re-triggers that detection on
+// restore when the window's own DPI is unchanged. In the detection-off mode the
+// host owns the scale outright: Edge never auto-updates it while parked, so
+// there is nothing stale to correct and the deferred probe stays off.
+func (w *windowsWebviewWindow) scheduleWebviewScaleResyncAfterRestore() {
+	if !w.monitorScaleDetectionOn {
+		return
+	}
+	w32.SetTimer(w.hwnd, scaleResyncTimerID, webviewScaleResyncDelayMs, 0)
+}
+
+// correctWebviewScaleAfterRestore is the deferred counterpart of
+// resyncWebviewDPIAfterUnminimiseIfDPIChanged, covering the case that function's
+// DPI gate is blind to: the window's DPI is unchanged across the minimise, but
+// Edge's monitor-scale detection still walked the rasterization scale to the
+// parked rect's monitor while the window was off-screen, and neither Edge (its
+// detection does not re-fire on restore) nor the host (the #5605 gate skips it,
+// and it would race the restore reconfiguration anyway) corrects it. The
+// renderer then keeps the parked monitor's devicePixelRatio until a manual
+// resize.
+//
+// Running from WM_TIMER has two properties the synchronous restore path cannot
+// offer: the whole restore message sequence — including the controller's own
+// Show() and ResizeWithBounds() calls — has fully completed, so the write here
+// cannot race the restore reconfiguration (#5605), and WM_TIMER is only
+// delivered once the message queue has drained. The comparison also keeps the
+// healthy path write-free: when Edge's scale already matches the window's real
+// DPI, nothing is written, preserving the single-writer invariant in every case
+// but the demonstrably-stale one. Calls are made only after the un-minimise
+// Show() has already touched the controller, so the controller is known live.
+func (w *windowsWebviewWindow) correctWebviewScaleAfterRestore() {
+	if w.isMinimizing {
+		// Re-minimised before the timer fired: nothing to verify now; the next
+		// un-minimise schedules a fresh check.
+		return
+	}
+	if !w.monitorScaleDetectionOn {
+		return
+	}
+	controller := w.chromium.GetController()
+	if controller == nil {
+		return
+	}
+	controller3 := controller.GetICoreWebView2Controller3()
+	if controller3 == nil {
+		return
+	}
+	dpiX, _ := w.DPI()
+	if dpiX == 0 {
+		return
+	}
+	// WebView2's RasterizationScale folds in the Windows "Make text bigger"
+	// factor as well as the monitor DPI scale. Compute the expected value the
+	// same way so the comparison does not mistake a user text-scale setting
+	// for a stale monitor scale and a correction does not drop it.
+	scale := float64(dpiX) / 96.0 * webviewTextScaleFactor()
+	// Same tolerance as resyncWebviewRasterizationScale: GetRasterizationScale
+	// returns a float that may not be bit-identical to the product above.
+	current, err := controller3.GetRasterizationScale()
+	if err != nil || math.Abs(current-scale) < 0.001 {
+		// Edge already matches the window DPI (the common case): no write.
+		return
+	}
+	if err := controller3.PutRasterizationScale(scale); err != nil {
+		globalApplication.error("failed to restore WebView2 rasterization scale after un-minimise: %s", err)
+		return
+	}
+	// Per WebView2's documented contract, an app that sets its own
+	// rasterization scale should have monitor-scale detection off. We only
+	// borrow the write for this one demonstrably-stale value, so make sure
+	// Edge's own tracking is still enabled afterwards; if the runtime turned
+	// it off implicitly, turn it back on.
+	if on, err := controller3.GetShouldDetectMonitorScaleChanges(); err == nil && !on {
+		if err := controller3.PutShouldDetectMonitorScaleChanges(true); err != nil {
+			globalApplication.error("failed to re-enable WebView2 monitor scale detection after un-minimise: %s", err)
+		}
+	}
+	// A scale re-put alone does not make WebView2 re-lay out content whose
+	// bounds are unchanged (#5544, verification round 3): re-assert the bounds
+	// so the page recomputes with the corrected scale.
+	w.chromium.Resize()
+}
+
+// webviewTextScaleFactor returns the Windows "Make text bigger" factor
+// (percent / 100), defaulting to 1.0 when the setting is absent (the usual
+// case is the default 100%). WebView2 multiplies the monitor DPI scale by this
+// factor in its rasterization scale.
+func webviewTextScaleFactor() float64 {
+	key, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Accessibility`, registry.QUERY_VALUE)
+	if err != nil {
+		return 1
+	}
+	defer key.Close()
+	value, _, err := key.GetIntegerValue("TextScaleFactor")
+	if err != nil || value < 100 || value > 500 {
+		return 1
+	}
+	return float64(value) / 100
 }
 
 // crossPermissionToWebView2Kind maps a cross-platform PermissionType to the
