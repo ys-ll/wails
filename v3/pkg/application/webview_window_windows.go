@@ -87,6 +87,11 @@ type windowsWebviewWindow struct {
 	showRequested     bool        // Track if show() was called before navigation completed
 	visibilityTimeout *time.Timer // Timeout to show window if navigation is delayed
 	windowShown       bool        // Track if window container has been shown
+	// pendingStartState is a StartState that could not be applied at creation
+	// because the window was created Hidden: every native call it maps to
+	// (maximise/minimise call ShowWindow; fullscreen sets WS_VISIBLE) would
+	// make the hidden window visible. show() applies it on the first show.
+	pendingStartState WindowState
 	// Track whether content protection has been applied to the native window yet
 	contentProtectionApplied bool
 
@@ -751,20 +756,42 @@ func (w *windowsWebviewWindow) run() {
 		w.setBackdropType(w.parent.options.Windows.BackdropType)
 	}
 
-	// Process StartState
-	switch options.StartState {
-	case WindowStateMaximised:
-		if w.parent.Resizable() {
-			w.maximise()
+	// Process StartState. A window created Hidden must stay invisible until
+	// Show() is called: maximise/minimise call ShowWindow and fullscreen sets
+	// WS_VISIBLE, all of which show a window created without WS_VISIBLE.
+	// Wails would still consider it hidden (windowShown/showRequested false),
+	// so the first NavigationCompleted hides the WebView controller again —
+	// leaving a visible, blank window. Defer the state to the first show()
+	// instead.
+	if options.Hidden {
+		switch options.StartState {
+		case WindowStateMaximised:
+			if w.parent.Resizable() {
+				w.pendingStartState = WindowStateMaximised
+			}
+		case WindowStateMinimised:
+			// Native content needs a size to attach to, so it minimises after that.
+			if options.NativeContent == nil {
+				w.pendingStartState = WindowStateMinimised
+			}
+		case WindowStateFullscreen:
+			w.pendingStartState = WindowStateFullscreen
 		}
-	case WindowStateMinimised:
-		// Native content needs a size to attach to, so it minimises after that.
-		if options.NativeContent == nil {
-			w.minimise()
+	} else {
+		switch options.StartState {
+		case WindowStateMaximised:
+			if w.parent.Resizable() {
+				w.maximise()
+			}
+		case WindowStateMinimised:
+			// Native content needs a size to attach to, so it minimises after that.
+			if options.NativeContent == nil {
+				w.minimise()
+			}
+		case WindowStateFullscreen:
+			w.fullscreen()
+		case WindowStateNormal:
 		}
-	case WindowStateFullscreen:
-		w.fullscreen()
-	case WindowStateNormal:
 	}
 
 	// Process window mask
@@ -1573,7 +1600,27 @@ func (w *windowsWebviewWindow) show() {
 	if w.parent.options.ShowInactive {
 		command = w32.SW_SHOWNOACTIVATE
 	}
+	// Apply a StartState deferred by a Hidden creation (see run()) on the
+	// first show, entering the requested state directly rather than showing
+	// normal and transitioning. Later show() calls use the plain command.
+	pendingStartState := WindowStateNormal
+	if !w.windowShown {
+		pendingStartState = w.pendingStartState
+		w.pendingStartState = WindowStateNormal
+		switch pendingStartState {
+		case WindowStateMaximised:
+			command = w32.SW_SHOWMAXIMIZED
+		case WindowStateMinimised:
+			command = w32.SW_SHOWMINIMIZED
+			if w.parent.options.ShowInactive {
+				command = w32.SW_SHOWMINNOACTIVE
+			}
+		}
+	}
 	w32.ShowWindow(w.hwnd, command)
+	if pendingStartState == WindowStateFullscreen {
+		w.fullscreen()
+	}
 	if w.parent.options.ShowInactive {
 		w32.SetWindowPos(w.hwnd, w32.HWND_BOTTOM, 0, 0, 0, 0, w32.SWP_NOMOVE|w32.SWP_NOSIZE|w32.SWP_NOACTIVATE)
 	} else if w.parent.options.NativeContent != nil && !w.windowShown {
